@@ -481,6 +481,7 @@ func (a *app) showNotification(text string, now time.Time) {
 	}
 	a.noticeText = text
 	a.noticeUntil = now.Add(5 * time.Second)
+	messageBeep()
 	if a.noticeCard != nil {
 		a.noticeCard.SetVisible(true)
 		a.noticeCard.Refresh()

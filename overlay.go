@@ -256,12 +256,6 @@ func (o *overlay) sync() {
 		showWindow(o.hwnd, swHide)
 		return
 	}
-	fg := getForegroundWindow()
-	root := getAncestor(fg, gaRoot)
-	if root != o.target && fg != o.target {
-		showWindow(o.hwnd, swHide)
-		return
-	}
 	var p point
 	clientToScreen(o.target, &p)
 	w, h := o.size()

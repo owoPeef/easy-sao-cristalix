@@ -58,6 +58,7 @@ var (
 	procGetSystemMetrics           = modUser32.NewProc("GetSystemMetrics")
 	procSetProcessDPIAware         = modUser32.NewProc("SetProcessDPIAware")
 	procMessageBoxW                = modUser32.NewProc("MessageBoxW")
+	procMessageBeep                = modUser32.NewProc("MessageBeep")
 	procGetClassNameW              = modUser32.NewProc("GetClassNameW")
 
 	procCreateSolidBrush = modGdi32.NewProc("CreateSolidBrush")
@@ -452,6 +453,8 @@ func messageBox(parent hwnd, text, caption string, flags uint32) {
 		uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(caption))),
 		uintptr(flags))
 }
+
+func messageBeep() { procMessageBeep.Call(0x00000040) } // MB_ICONASTERISK
 
 func processName(pid uint32) string {
 	h, err := windows.OpenProcess(processQueryLimited, false, pid)
