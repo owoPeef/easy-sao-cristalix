@@ -79,6 +79,8 @@ var (
 	procEnumWindows              = modUser32.NewProc("EnumWindows")
 	procGetForegroundWindow      = modUser32.NewProc("GetForegroundWindow")
 	procSetFocus                 = modUser32.NewProc("SetFocus")
+	procRegisterHotKey           = modUser32.NewProc("RegisterHotKey")
+	procUnregisterHotKey         = modUser32.NewProc("UnregisterHotKey")
 )
 
 const (
@@ -120,9 +122,13 @@ const (
 	wmCaptureChanged = 0x0215
 	wmEraseBkgnd     = 0x0014
 	wmNcHitTest      = 0x0084
+	wmHotKey         = 0x0312
+	modAlt           = 0x0001
+	modControl       = 0x0002
 	htTransparent    = 0xFFFFFFFF
 
 	vkEscape = 0x1B
+	vkDelete = 0x2E
 
 	colorWindow  = 5
 	transparent  = 1
@@ -536,6 +542,12 @@ func getForegroundWindow() hwnd {
 }
 
 func setFocus(h hwnd) { procSetFocus.Call(uintptr(h)) }
+
+func registerHotKey(h hwnd, id, modifiers, key int) bool {
+	r, _, _ := procRegisterHotKey.Call(uintptr(h), uintptr(id), uintptr(modifiers), uintptr(key))
+	return r != 0
+}
+func unregisterHotKey(h hwnd, id int) { procUnregisterHotKey.Call(uintptr(h), uintptr(id)) }
 
 func enumWindows(cb uintptr) {
 	procEnumWindows.Call(cb, 0)

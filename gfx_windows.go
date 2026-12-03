@@ -12,6 +12,7 @@ import (
 var (
 	procCreateRoundRectRgn     = modGdi32.NewProc("CreateRoundRectRgn")
 	procFillRgn                = modGdi32.NewProc("FillRgn")
+	procFrameRgn               = modGdi32.NewProc("FrameRgn")
 	procCreateCompatibleDC     = modGdi32.NewProc("CreateCompatibleDC")
 	procCreateCompatibleBitmap = modGdi32.NewProc("CreateCompatibleBitmap")
 	procBitBlt                 = modGdi32.NewProc("BitBlt")
@@ -31,15 +32,21 @@ const (
 
 // Палитра
 var (
-	colBg     = rgb(18, 20, 26)
-	colPanel  = rgb(27, 30, 39)
-	colField  = rgb(36, 40, 52)
-	colText   = rgb(240, 242, 248)
-	colMuted  = rgb(128, 138, 160)
-	colAccent = rgb(95, 145, 240)
-	colWarm   = rgb(248, 170, 80)
-	colGood   = rgb(105, 215, 150)
-	colBad    = rgb(255, 120, 120)
+	// Палитра вдохновлена тёмной темой arvion.pw.
+	colBg               = rgb(11, 15, 20) // background
+	colPanel            = rgb(21, 27, 36) // surface
+	colRaised           = rgb(28, 36, 48) // surface-raised
+	colOverlay          = rgb(36, 48, 68) // surface-overlay
+	colField            = colRaised
+	colBorder           = rgb(45, 58, 77)
+	colText             = rgb(226, 232, 240) // foreground
+	colMuted            = rgb(148, 163, 184)
+	colAccent           = rgb(45, 212, 191) // teal accent
+	colAccentHover      = rgb(20, 184, 166)
+	colAccentForeground = rgb(4, 47, 46)
+	colWarm             = rgb(251, 191, 36)
+	colGood             = rgb(34, 197, 94)
+	colBad              = rgb(239, 68, 68)
 )
 
 func put(dc windows.Handle, s string, r rect, f uint32) { drawText(dc, s, &r, f) }
@@ -51,6 +58,17 @@ func fillRoundRect(dc windows.Handle, r rect, radius int32, color uint32) {
 	}
 	br := createBrush(color)
 	procFillRgn.Call(uintptr(dc), rgn, uintptr(br))
+	deleteObject(br)
+	deleteObject(windows.Handle(rgn))
+}
+
+func strokeRoundRect(dc windows.Handle, r rect, radius int32, color uint32, width int32) {
+	rgn, _, _ := procCreateRoundRectRgn.Call(uintptr(r.Left), uintptr(r.Top), uintptr(r.Right+1), uintptr(r.Bottom+1), uintptr(radius), uintptr(radius))
+	if rgn == 0 {
+		return
+	}
+	br := createBrush(color)
+	procFrameRgn.Call(uintptr(dc), rgn, uintptr(br), uintptr(width), uintptr(width))
 	deleteObject(br)
 	deleteObject(windows.Handle(rgn))
 }

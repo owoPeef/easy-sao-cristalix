@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -21,21 +20,27 @@ const (
 	btnPick buttonID = iota
 	btnCycle
 	btnMove
-	btnApplyEP
 	btnBrowse
 	btnClearRaids
+	btnMode
+	btnMongo
+	btnClearMongo
 )
 
 const (
 	wmChar = 0x0102
 
-	fieldNone = 0
-	fieldEP   = 1
-	fieldLog  = 2
+	fieldNone  = 0
+	fieldLog   = 2
+	fieldMongo = 3
+
+	hotkeyToggle = 1
+	hotkeyExit   = 2
 
 	pad       = 20
 	maxRaids  = 20
-	listShown = 5
+	listShown = 20
+	raidTTL   = 3 * time.Minute // рейд убирается из списка через 3 минуты после открытия
 )
 
 type uiButton struct {
@@ -54,14 +59,24 @@ type app struct {
 	target                          hwnd
 	targetInfo, status              string
 	buttons                         []uiButton
-	epRect, logRect                 rect
+	gamePanel                       rect
+	timerPanel                      rect
+	mongoPanel                      rect
+	logPanel                        rect
+	raidPanel                       rect
+	statusRect                      rect
+	logRect                         rect
+	mongoRect                       rect
+	mongoState                      string
+	mongoURI                        string
+	mongo                           *mongoWorker
+	toggleRects                     []rect // галочки таймеров, по индексу spawnEvents
+	hidden                          map[string]bool
 	selected                        int
 	moving                          bool
 	focus                           int
-	epInput, logInput               string
+	logInput                        string
 	raids                           []raidEntry
-	epMinutes                       int
-	epNext                          time.Time
 	watcher                         *logWatcher
 	logState                        string
 	logOK                           bool
@@ -75,7 +90,22 @@ type app struct {
 }
 
 var theApp *app
-var eventNames = []string{"ЛП", "СП", "СЛП", "ЭП"}
+
+// Цвета таймеров, по индексу spawnEvents.
+var eventColors = []uint32{rgb(255, 198, 90), rgb(104, 190, 255), rgb(194, 140, 255), rgb(115, 225, 160)}
+
+func (a *app) eventShown(i int) bool { return !a.hidden[spawnEvents[i].name] }
+
+// Индексы включённых таймеров.
+func (a *app) shownEvents() []int {
+	var out []int
+	for i := range spawnEvents {
+		if a.eventShown(i) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
 
 func main() {
 	runtime.LockOSThread()
@@ -90,15 +120,26 @@ func runUI() error {
 	cfg := loadConfig()
 	a := &app{
 		inst: inst, cfg: cfg,
-		status:    "Нажми «Выбрать окно» и укажи окно игры",
-		epMinutes: cfg.EPMinutes, epInput: strconv.Itoa(cfg.EPMinutes),
-		epNext:          time.Now().Add(time.Duration(cfg.EPMinutes) * time.Minute),
+		status:          "Нажми «Выбрать окно» и укажи окно игры",
+		hidden:          map[string]bool{},
 		logInput:        cfg.LogPath,
 		lastEventMinute: time.Now().Unix() / 60,
 		bg:              createBrush(colBg),
 		font:            createFont(-16, fwNormal, "Segoe UI"),
-		fontBig:         createFont(-24, fwBold, "Segoe UI"),
+		fontBig:         createFont(-25, fwBold, "Segoe UI"),
 		fontBold:        createFont(-14, fwBold, "Segoe UI"),
+		mongo:           newMongoWorker(),
+		mongoState:      "MongoDB не подключена",
+	}
+	if uri, e := unprotectURI(cfg.MongoURIProtected); e == nil {
+		a.mongoURI = uri
+		if uri != "" {
+			a.mongo.Connect(uri)
+			a.mongoState = "Подключение к MongoDB…"
+		}
+	}
+	for _, name := range cfg.HiddenEvents {
+		a.hidden[name] = true
 	}
 	theApp = a
 	var err error
@@ -123,15 +164,22 @@ func runUI() error {
 	if _, err = registerClass(&wc); err != nil {
 		return err
 	}
-	h, err := createWindow(wsExAppWindow, wsCaption|wsSysMenu|wsMinBox|wsVisible|wsClipChildren, "EasySAOManager", "EasySAO — игровой оверлей", 160, 60, 540, 700, 0, inst)
+	h, err := createWindow(wsExAppWindow, wsCaption|wsSysMenu|wsMinBox|wsClipChildren|wsVisible, "EasySAOManager", "EasySAO — игровой оверлей", 100, 50, 1060, 820, 0, inst)
 	if err != nil {
 		return err
 	}
 	a.hwnd = h
 	a.layout()
 	a.picker = newPicker(inst, h, a.timerCard.hwnd, a.onWindowPicked)
+	registerHotKey(h, hotkeyToggle, modAlt|modControl, 'O')
+	registerHotKey(h, hotkeyExit, modAlt|modControl, 'Q')
 	a.applyLogPath(true)
 	setTimer(h, 1, 100)
+	if cfg.TargetExe != "" || cfg.TargetTitle != "" {
+		if target := findGameWindow(cfg.TargetExe, cfg.TargetTitle); target != 0 {
+			a.onWindowPicked(target)
+		}
+	}
 	showWindow(h, swShow)
 	updateWindow(h)
 	var m msg
@@ -171,13 +219,20 @@ func (a *app) wndProc(h hwnd, m uint32, wParam, lParam uintptr) uintptr {
 			a.picker.OnMouseMove()
 			return 0
 		}
-		if ptInRect(a.epRect, x, y) {
-			a.setField(fieldEP)
-			setFocus(h)
-			return 0
+		for i, r := range a.toggleRects {
+			if ptInRect(r, x, y) {
+				a.setField(fieldNone)
+				a.toggleEvent(i)
+				return 0
+			}
 		}
 		if ptInRect(a.logRect, x, y) {
 			a.setField(fieldLog)
+			setFocus(h)
+			return 0
+		}
+		if ptInRect(a.mongoRect, x, y) {
+			a.setField(fieldMongo)
 			setFocus(h)
 			return 0
 		}
@@ -220,6 +275,15 @@ func (a *app) wndProc(h hwnd, m uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 	case wmKeyDown:
+		if wParam == vkDelete && a.focus != fieldNone {
+			if a.focus == fieldMongo {
+				a.clearMongoURI()
+			} else {
+				a.logInput = ""
+				invalidate(a.hwnd)
+			}
+			return 0
+		}
 		if wParam == vkEscape && a.picker != nil && a.picker.active {
 			a.picker.Stop()
 			a.timerCard.SetVisible(true)
@@ -238,7 +302,26 @@ func (a *app) wndProc(h hwnd, m uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmDestroy:
 		killTimer(h, 1)
+		unregisterHotKey(h, hotkeyToggle)
+		unregisterHotKey(h, hotkeyExit)
 		postQuitMessage(0)
+		return 0
+	case wmHotKey:
+		if wParam == hotkeyToggle {
+			if isWindowVisible(h) {
+				showWindow(h, swHide)
+			} else {
+				showWindow(h, swShow)
+				updateWindow(h)
+			}
+			return 0
+		}
+		if wParam == hotkeyExit {
+			destroyWindow(h)
+			return 0
+		}
+	case wmClose:
+		destroyWindow(h)
 		return 0
 	}
 	return defWindowProc(h, m, wParam, lParam)
@@ -251,13 +334,6 @@ func (a *app) tick() {
 		a.noticeQueue = a.noticeQueue[1:]
 		a.showNotification(next, now)
 	}
-	epDue := !now.Before(a.epNext)
-	for !now.Before(a.epNext) {
-		a.epNext = a.epNext.Add(time.Duration(a.epMinutes) * time.Minute)
-	}
-	if epDue {
-		a.showNotification("Открылось ЭП", now)
-	}
 	if a.timerCard != nil {
 		a.timerCard.sync()
 	}
@@ -267,16 +343,25 @@ func (a *app) tick() {
 	if a.noticeCard != nil {
 		a.noticeCard.sync()
 	}
+	if a.mongo != nil {
+		if s, ok := a.mongo.Status(); ok {
+			a.mongoState = s
+			invalidate(a.hwnd)
+		}
+	}
 	minute := now.Unix() / 60
 	if minute != a.lastEventMinute {
 		a.lastEventMinute = minute
-		if name := eventAtMinute(now); name != "" {
-			a.showNotification("Открылось "+name, now)
+		for _, i := range eventsAtMinute(now) {
+			if a.eventShown(i) {
+				a.showNotification("Открылось "+spawnEvents[i].name, now)
+			}
 		}
 	}
 	if sec := now.Unix(); sec != a.lastSec {
 		a.lastSec = sec
 		a.pollLog()
+		a.raids = pruneRaids(a.raids, now)
 		a.refreshCards()
 		invalidate(a.hwnd)
 	}
@@ -313,17 +398,48 @@ func (a *app) layout() {
 	cr, _ := getClientRect(a.hwnd)
 	w := cr.Right
 	x0, x1 := int32(pad+12), w-int32(pad+12)
-	half := (x1 - x0 - 10) / 2
-	a.buttons = []uiButton{
-		{btnPick, "ВЫБРАТЬ ОКНО ИГРЫ", rect{x0, 144, x0 + half, 184}, false},
-		{btnCycle, "СМЕНИТЬ АКТИВНОЕ", rect{x1 - half, 144, x1, 184}, false},
-		{btnMove, a.moveLabel(), rect{x0, 192, x1, 232}, false},
-		{btnApplyEP, "ПРИМЕНИТЬ", rect{x0 + 142, 286, x0 + 292, 322}, false},
-		{btnBrowse, "ОБЗОР…", rect{x1 - 100, 376, x1, 412}, false},
-		{btnClearRaids, "ОЧИСТИТЬ", rect{x1 - 100, 463, x1, 487}, false},
+	gap := int32(16)
+	usable := x1 - x0 - gap
+	leftW := usable * 45 / 100
+	if leftW < 400 {
+		leftW = 400
 	}
-	a.epRect = rect{x0, 286, x0 + 130, 322}
-	a.logRect = rect{x0, 376, x1 - 110, 412}
+	if leftW > usable-420 {
+		leftW = usable - 420
+	}
+	leftEnd := x0 + leftW
+	rightStart := leftEnd + gap
+	half := (leftW - 10) / 2
+	a.gamePanel = rect{x0, 92, leftEnd, 276}
+	a.timerPanel = rect{x0, 290, leftEnd, 412}
+	a.mongoPanel = rect{x0, 426, leftEnd, 572}
+	a.logPanel = rect{x0, 586, leftEnd, 730}
+	a.raidPanel = rect{rightStart, 92, x1, 730}
+	a.statusRect = rect{pad, 746, w - pad, 774}
+	a.buttons = []uiButton{
+		{btnPick, "ВЫБРАТЬ ОКНО", rect{x0 + 12, 158, x0 + 12 + half, 194}, false},
+		{btnCycle, "СМЕНИТЬ ЦЕЛЬ", rect{leftEnd - 12 - half, 158, leftEnd - 12, 194}, false},
+		{btnMove, a.moveLabel(), rect{x0 + 12, 202, leftEnd - 12, 238}, false},
+		{btnMode, a.modeLabel(), rect{x0 + 12, 242, leftEnd - 12, 272}, false},
+		{btnMongo, "ПОДКЛЮЧИТЬ", rect{leftEnd - 204, 504, leftEnd - 102, 540}, false},
+		{btnClearMongo, "ОЧИСТИТЬ", rect{leftEnd - 94, 504, leftEnd - 12, 540}, false},
+		{btnBrowse, "ОБЗОР…", rect{leftEnd - 98, 620, leftEnd - 12, 656}, false},
+		{btnClearRaids, "ОЧИСТИТЬ СПИСОК", rect{x1 - 158, 680, x1 - 12, 712}, false},
+	}
+	a.mongoRect = rect{x0 + 12, 460, leftEnd - 12, 496}
+	a.logRect = rect{x0 + 12, 620, leftEnd - 108, 656}
+	const toggleGap = int32(8)
+	toggleX := x0 + 12
+	toggleRight := leftEnd - 12
+	cell := (toggleRight - toggleX - toggleGap) / 2
+	a.toggleRects = a.toggleRects[:0]
+	for i := int32(0); i < int32(len(spawnEvents)); i++ {
+		col := i % 2
+		row := i / 2
+		l := toggleX + col*(cell+toggleGap)
+		top := int32(326) + row*40
+		a.toggleRects = append(a.toggleRects, rect{l, top, l + cell, top + 34})
+	}
 }
 
 func (a *app) hit(x, y int32) (buttonID, bool) {
@@ -346,8 +462,8 @@ func (a *app) setField(f int) {
 	switch prev {
 	case fieldLog:
 		a.applyLogPath(false)
-	case fieldEP:
-		a.applyEP(false)
+	case fieldMongo:
+		a.saveMongoURI()
 	}
 	invalidate(a.hwnd)
 }
@@ -362,8 +478,21 @@ func (a *app) click(id buttonID) {
 		invalidate(a.hwnd)
 		a.picker.Start()
 	case btnCycle:
-		a.selected = (a.selected + 1) % len(eventNames)
-		a.status = "Активное событие: " + eventNames[a.selected]
+		shown := a.shownEvents()
+		if len(shown) == 0 {
+			a.status = "Все таймеры выключены — включи хотя бы один галочкой"
+			invalidate(a.hwnd)
+			break
+		}
+		next := shown[0]
+		for _, i := range shown {
+			if i > a.selected {
+				next = i
+				break
+			}
+		}
+		a.selected = next
+		a.status = "Активное событие: " + spawnEvents[a.selected].name
 		a.timerCard.Refresh()
 		invalidate(a.hwnd)
 	case btnMove:
@@ -378,8 +507,6 @@ func (a *app) click(id buttonID) {
 			a.saveConfig()
 		}
 		invalidate(a.hwnd)
-	case btnApplyEP:
-		a.applyEP(true)
 	case btnBrowse:
 		if p := browseLogFile(a.hwnd); p != "" {
 			a.logInput = p
@@ -391,30 +518,80 @@ func (a *app) click(id buttonID) {
 		a.status = "Список рейдов очищен"
 		a.refreshCards()
 		invalidate(a.hwnd)
+	case btnMode:
+		a.cfg.AlwaysOnTop = !a.cfg.AlwaysOnTop
+		a.saveConfig()
+		a.refreshCards()
+		a.status = "Режим: " + a.modeLabel()
+		for i := range a.buttons {
+			if a.buttons[i].id == btnMode {
+				a.buttons[i].label = a.modeLabel()
+			}
+		}
+		invalidate(a.hwnd)
+	case btnMongo:
+		a.connectMongo()
+	case btnClearMongo:
+		a.clearMongoURI()
 	}
 }
 
-func (a *app) applyEP(force bool) {
-	n, e := strconv.Atoi(strings.TrimSpace(a.epInput))
-	if e != nil || n <= 0 || n > 1440 {
-		if force {
-			a.status = "Для ЭП укажи интервал от 1 до 1440 минут"
-		} else {
-			a.epInput = strconv.Itoa(a.epMinutes)
-		}
+func (a *app) clearMongoURI() {
+	a.mongoURI = ""
+	a.cfg.MongoURIProtected = ""
+	a.cfg.save()
+	if a.mongo != nil {
+		a.mongo.Connect("")
+	}
+	a.mongoState = "URI очищен • MongoDB отключена"
+	if a.focus == fieldMongo {
+		a.focus = fieldNone
+	}
+	invalidate(a.hwnd)
+}
+
+func (a *app) modeLabel() string {
+	if a.cfg.AlwaysOnTop {
+		return "РЕЖИМ: ПОВЕРХ ВСЕГО"
+	}
+	return "РЕЖИМ: ТОЛЬКО АКТИВНОЕ ОКНО"
+}
+
+func (a *app) saveMongoURI() {
+	protected, err := protectURI(strings.TrimSpace(a.mongoURI))
+	if err != nil {
+		a.mongoState = "Не удалось сохранить URI MongoDB"
+		return
+	}
+	a.cfg.MongoURIProtected = protected
+	a.cfg.save()
+}
+
+func (a *app) connectMongo() {
+	uri := strings.TrimSpace(a.mongoURI)
+	if !strings.HasPrefix(uri, "mongodb://") && !strings.HasPrefix(uri, "mongodb+srv://") {
+		a.mongoState = "Укажи MongoDB URI (mongodb:// или mongodb+srv://)"
 		invalidate(a.hwnd)
 		return
 	}
-	if !force && n == a.epMinutes {
-		return
-	}
-	a.epMinutes = n
-	a.epNext = time.Now().Add(time.Duration(n) * time.Minute)
-	a.cfg.EPMinutes = n
-	a.saveConfig()
-	a.status = fmt.Sprintf("Интервал ЭП установлен: %d мин", n)
+	a.saveMongoURI()
+	a.mongo.Connect(uri)
+	a.mongoState = "Подключение к MongoDB…"
 	invalidate(a.hwnd)
-	a.timerCard.Refresh()
+}
+
+func (a *app) toggleEvent(i int) {
+	name := spawnEvents[i].name
+	if a.hidden[name] {
+		delete(a.hidden, name)
+		a.status = name + ": показывается"
+	} else {
+		a.hidden[name] = true
+		a.status = name + ": скрыто"
+	}
+	a.saveConfig()
+	a.refreshCards()
+	invalidate(a.hwnd)
 }
 
 func (a *app) applyLogPath(force bool) {
@@ -460,18 +637,42 @@ func (a *app) pollLog() {
 	a.logOK = true
 	a.logState = fmt.Sprintf("Читаю %s • найдено рейдов: %d", filepath.Base(a.watcher.file), a.watcher.Total)
 	if len(got) > 0 {
-		a.raids = append(a.raids, got...)
+		for _, parsed := range got {
+			if parsed.Record != nil && a.mongo != nil {
+				a.mongo.Enqueue(*parsed.Record)
+			}
+			if parsed.Raid != nil {
+				a.raids = append(a.raids, *parsed.Raid)
+			}
+		}
 		if len(a.raids) > maxRaids {
 			a.raids = a.raids[len(a.raids)-maxRaids:]
 		}
-		a.status = "Рейд: " + got[len(got)-1].text
+		for i := len(got) - 1; i >= 0; i-- {
+			if got[i].Raid != nil {
+				a.status = "Рейд: " + got[i].Raid.text
+				break
+			}
+		}
 		if !suppress {
 			for _, event := range got {
-				location := strings.TrimSpace(event.text)
-				a.showNotification("Открылся рейд на "+location, time.Now())
+				if event.Raid != nil {
+					a.showNotification(event.Raid.notice, time.Now())
+				}
 			}
 		}
 	}
+}
+
+// Оставляет только рейды, открытые не раньше чем raidTTL назад.
+func pruneRaids(raids []raidEntry, now time.Time) []raidEntry {
+	kept := raids[:0]
+	for _, e := range raids {
+		if now.Sub(e.at) < raidTTL {
+			kept = append(kept, e)
+		}
+	}
+	return kept
 }
 
 func (a *app) showNotification(text string, now time.Time) {
@@ -488,52 +689,30 @@ func (a *app) showNotification(text string, now time.Time) {
 	}
 }
 
-func eventAtMinute(now time.Time) string {
-	switch now.Minute() {
-	case 0, 30:
-		return "ЛП"
-	case 15, 45:
-		return "СП"
-	case 10, 40:
-		return "СЛП"
-	default:
-		return ""
-	}
-}
-
 func (a *app) inputChar(ch uint16) {
-	p, max := &a.epInput, 4
-	if a.focus == fieldLog {
-		p, max = &a.logInput, 400
+	p, max := &a.logInput, 400
+	if a.focus == fieldMongo {
+		p, max = &a.mongoURI, 500
 	}
 	switch {
+	case ch == 1: // Ctrl+A — очистить поле целиком
+		*p = ""
 	case ch == 8:
 		if runes := []rune(*p); len(runes) > 0 {
 			*p = string(runes[:len(runes)-1])
 		}
 	case ch == 13:
-		if a.focus == fieldLog {
-			a.applyLogPath(true)
+		if a.focus == fieldMongo {
+			a.connectMongo()
 		} else {
-			a.applyEP(true)
+			a.applyLogPath(true)
 		}
 	case ch == 22: // Ctrl+V
 		t := clipboardText()
-		if a.focus == fieldEP {
-			t = strings.Map(func(r rune) rune {
-				if r >= '0' && r <= '9' {
-					return r
-				}
-				return -1
-			}, t)
-		}
 		if n := len([]rune(*p)) + len([]rune(t)); n <= max {
 			*p += t
 		}
 	case ch >= 32 && ch != 127 && (ch < 0xD800 || ch > 0xDFFF):
-		if a.focus == fieldEP && (ch < '0' || ch > '9') {
-			break
-		}
 		if len([]rune(*p)) < max {
 			*p += string(rune(ch))
 		}
@@ -551,6 +730,8 @@ func (a *app) onWindowPicked(h hwnd) {
 	title := getWindowText(h)
 	pid := windowPID(h)
 	exe := processName(pid)
+	a.cfg.TargetExe, a.cfg.TargetTitle = exe, title
+	a.cfg.save()
 	a.targetInfo = fmt.Sprintf("%s  |  %s  |  PID %d", title, exe, pid)
 	a.status = "Оверлей подключён к выбранному окну"
 	a.timerCard.SetTarget(h)
@@ -568,28 +749,41 @@ func (a *app) saveConfig() {
 		a.cfg.TimerX, a.cfg.TimerY = a.timerCard.offsetX, a.timerCard.offsetY
 		a.cfg.RaidX, a.cfg.RaidY = a.raidCard.offsetX, a.raidCard.offsetY
 	}
-	a.cfg.EPMinutes = a.epMinutes
+	a.cfg.HiddenEvents = a.cfg.HiddenEvents[:0]
+	for _, e := range spawnEvents {
+		if a.hidden[e.name] {
+			a.cfg.HiddenEvents = append(a.cfg.HiddenEvents, e.name)
+		}
+	}
+	a.saveMongoURI()
 	a.cfg.save()
 }
 
 // ---------- paint ----------
 
-func (a *app) panel(dc windows.Handle, w, top, bottom int32, label string) {
-	fillRoundRect(dc, rect{pad, top, w - pad, bottom}, 12, colPanel)
+func (a *app) panel(dc windows.Handle, bounds rect, label string) {
+	fillRoundRect(dc, bounds, 16, colPanel)
+	strokeRoundRect(dc, bounds, 16, colBorder, 1)
+	fillRoundRect(dc, rect{bounds.Left + 14, bounds.Top + 15, bounds.Left + 18, bounds.Top + 21}, 2, colAccent)
 	selectObject(dc, a.fontBold)
 	setTextColor(dc, colMuted)
-	put(dc, label, rect{pad + 12, top + 8, w - pad - 12, top + 26}, dtLeft|dtVCenter|dtSingleLine)
+	put(dc, label, rect{bounds.Left + 25, bounds.Top + 8, bounds.Right - 14, bounds.Top + 28}, dtLeft|dtVCenter|dtSingleLine)
 }
 
 func (a *app) paint(dc windows.Handle, rc rect) {
 	w := rc.Right
-	x0, x1 := int32(pad+12), w-int32(pad+12)
 	fillRect(dc, &rc, a.bg)
 	setBkMode(dc, transparent)
 
 	selectObject(dc, a.fontBig)
 	setTextColor(dc, colText)
-	put(dc, "EasySAO", rect{pad, 12, w - 160, 46}, dtLeft|dtVCenter|dtSingleLine)
+	fillRoundRect(dc, rect{pad, 14, pad + 36, 50}, 11, colAccent)
+	selectObject(dc, a.fontBold)
+	setTextColor(dc, colAccentForeground)
+	put(dc, "A", rect{pad, 14, pad + 36, 50}, dtCenter|dtVCenter|dtSingleLine)
+	selectObject(dc, a.fontBig)
+	setTextColor(dc, colText)
+	put(dc, "EasySAO", rect{pad + 48, 12, w - 160, 46}, dtLeft|dtVCenter|dtSingleLine)
 	selectObject(dc, a.fontBold)
 	setTextColor(dc, colAccent)
 	put(dc, time.Now().Format("15:04:05"), rect{w - 160, 12, w - pad, 46}, dtRight|dtVCenter|dtSingleLine)
@@ -597,39 +791,64 @@ func (a *app) paint(dc windows.Handle, rc rect) {
 	setTextColor(dc, colMuted)
 	put(dc, "Таймеры спавна и рейды поверх игры", rect{pad, 48, w - pad, 72}, dtLeft|dtVCenter|dtSingleLine)
 
-	a.panel(dc, w, 84, 244, "ОКНО ИГРЫ")
-	a.panel(dc, w, 256, 332, "ПЕРИОД ЭП (МИНУТЫ)")
-	a.panel(dc, w, 344, 446, "ПУТЬ К ЛОГАМ КЛИЕНТА (ПАПКА ИЛИ latest.log)")
-	a.panel(dc, w, 458, 620, "ПОСЛЕДНИЕ РЕЙДЫ")
+	a.panel(dc, a.gamePanel, "ПОДКЛЮЧЕНИЕ К ИГРЕ")
+	a.panel(dc, a.timerPanel, "ТАЙМЕРЫ СПАВНА")
+	a.panel(dc, a.mongoPanel, "БАЗА ДАННЫХ")
+	a.panel(dc, a.logPanel, "ИСТОЧНИК ЛОГА")
+	a.panel(dc, a.raidPanel, "ИСТОРИЯ РЕЙДОВ • 3 МИНУТЫ")
 
 	selectObject(dc, a.font)
 	if a.targetInfo == "" {
 		setTextColor(dc, colMuted)
 	} else {
-		setTextColor(dc, rgb(135, 195, 250))
+		setTextColor(dc, colAccent)
 	}
-	put(dc, a.targetInfoOrPlaceholder(), rect{x0, 112, x1, 134}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+	put(dc, a.targetInfoOrPlaceholder(), rect{a.gamePanel.Left + 14, 126, a.gamePanel.Right - 14, 152}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
 
 	for _, b := range a.buttons {
-		col, hot := rgb(46, 72, 128), rgb(62, 96, 170)
+		col, hot, textColor := colOverlay, colBorder, colText
 		switch b.id {
-		case btnCycle, btnBrowse, btnClearRaids:
-			col, hot = rgb(48, 53, 68), rgb(66, 72, 92)
+		case btnPick, btnMongo:
+			col, hot, textColor = colAccent, colAccentHover, colAccentForeground
+		case btnCycle, btnBrowse:
+			col, hot, textColor = colRaised, colOverlay, colText
+		case btnClearMongo:
+			col, hot, textColor = rgb(70, 32, 38), rgb(127, 29, 29), rgb(252, 165, 165)
+		case btnClearRaids:
+			col, hot, textColor = colBad, rgb(220, 38, 38), rgb(255, 255, 255)
 		case btnMove:
 			if a.moving {
-				col, hot = rgb(36, 112, 82), rgb(46, 138, 100)
+				col, hot, textColor = colGood, rgb(22, 163, 74), rgb(5, 46, 22)
+			} else {
+				col, hot, textColor = colRaised, colOverlay, colMuted
 			}
+		case btnMode:
+			col, hot, textColor = colOverlay, colBorder, colAccent
 		}
 		if b.hot {
 			col = hot
 		}
-		fillRoundRect(dc, b.bounds, 8, col)
+		fillRoundRect(dc, b.bounds, 12, col)
+		if b.id != btnPick && b.id != btnMongo && b.id != btnClearRaids && !(b.id == btnMove && a.moving) {
+			strokeRoundRect(dc, b.bounds, 12, colBorder, 1)
+		}
 		selectObject(dc, a.fontBold)
-		setTextColor(dc, rgb(250, 251, 255))
+		setTextColor(dc, textColor)
 		put(dc, b.label, b.bounds, dtCenter|dtVCenter|dtSingleLine)
 	}
 
-	a.paintField(dc, a.epRect, a.epInput, a.focus == fieldEP, "60")
+	for i, r := range a.toggleRects {
+		a.paintToggle(dc, r, i)
+	}
+	maskedURI := strings.Repeat("•", len([]rune(a.mongoURI)))
+	a.paintField(dc, a.mongoRect, maskedURI, a.focus == fieldMongo, "mongodb://host:27017/database")
+	selectObject(dc, a.font)
+	if strings.Contains(a.mongoState, "подключ") || strings.Contains(a.mongoState, "синхрониз") {
+		setTextColor(dc, colGood)
+	} else {
+		setTextColor(dc, colMuted)
+	}
+	put(dc, a.mongoState+" • URI защищён Windows", rect{a.mongoPanel.Left + 14, 544, a.mongoPanel.Right - 14, 566}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
 	a.paintField(dc, a.logRect, a.logInput, a.focus == fieldLog, `C:\Users\...\logs`)
 
 	selectObject(dc, a.font)
@@ -638,41 +857,76 @@ func (a *app) paint(dc windows.Handle, rc rect) {
 	} else {
 		setTextColor(dc, colBad)
 	}
-	put(dc, a.logState, rect{x0, 418, x1, 440}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+	put(dc, a.logState, rect{a.logPanel.Left + 14, 664, a.logPanel.Right - 14, 688}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
 
-	y := int32(492)
+	y := int32(130)
 	if len(a.raids) == 0 {
 		setTextColor(dc, colMuted)
-		put(dc, "Пока пусто — жду строку «Открылся рейд» в логе", rect{x0, y, x1, y + 24}, dtLeft|dtVCenter|dtSingleLine)
+		put(dc, "Пока нет рейдов — записи появятся из latest.log", rect{a.raidPanel.Left + 14, y, a.raidPanel.Right - 14, y + 28}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
 	}
 	for i, shown := len(a.raids)-1, 0; i >= 0 && shown < listShown; i, shown = i-1, shown+1 {
 		e := a.raids[i]
+		if shown%2 == 1 {
+			fillRoundRect(dc, rect{a.raidPanel.Left + 10, y, a.raidPanel.Right - 10, y + 25}, 5, colRaised)
+		}
 		selectObject(dc, a.fontBold)
 		setTextColor(dc, colWarm)
-		put(dc, e.at.Format("15:04"), rect{x0, y, x0 + 52, y + 24}, dtLeft|dtVCenter|dtSingleLine)
+		put(dc, e.at.Format("15:04"), rect{a.raidPanel.Left + 18, y, a.raidPanel.Left + 78, y + 25}, dtLeft|dtVCenter|dtSingleLine)
 		selectObject(dc, a.font)
 		setTextColor(dc, colText)
-		put(dc, e.text, rect{x0 + 58, y, x1, y + 24}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
-		y += 24
+		put(dc, e.text, rect{a.raidPanel.Left + 84, y, a.raidPanel.Right - 20, y + 25}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+		y += 27
 	}
 
 	selectObject(dc, a.font)
 	setTextColor(dc, colMuted)
-	put(dc, a.status, rect{pad, rc.Bottom - 32, w - pad, rc.Bottom - 8}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+	fillRoundRect(dc, a.statusRect, 10, colPanel)
+	strokeRoundRect(dc, a.statusRect, 10, colBorder, 1)
+	fillRoundRect(dc, rect{a.statusRect.Left + 12, a.statusRect.Top + 11, a.statusRect.Left + 18, a.statusRect.Top + 17}, 3, colAccent)
+	put(dc, a.status, rect{a.statusRect.Left + 28, a.statusRect.Top, a.statusRect.Right - 12, a.statusRect.Bottom}, dtLeft|dtVCenter|dtSingleLine|dtEndEllipsis)
+}
+
+// Галочка таймера: квадрат + название цветом таймера (серым, если выключен).
+func (a *app) paintToggle(dc windows.Handle, r rect, i int) {
+	on := a.eventShown(i)
+	fillRoundRect(dc, r, 12, colRaised)
+	border := colBorder
+	if on {
+		border = colAccent
+	}
+	strokeRoundRect(dc, r, 12, border, 1)
+	box := rect{r.Left + 10, r.Top + 9, r.Left + 28, r.Top + 27}
+	if on {
+		fillRoundRect(dc, box, 5, colAccent)
+		selectObject(dc, a.fontBold)
+		setTextColor(dc, colAccentForeground)
+		put(dc, "✓", box, dtCenter|dtVCenter|dtSingleLine)
+	} else {
+		fillRoundRect(dc, box, 5, colBorder)
+		fillRoundRect(dc, rect{box.Left + 2, box.Top + 2, box.Right - 2, box.Bottom - 2}, 4, colRaised)
+	}
+	selectObject(dc, a.fontBold)
+	if on {
+		setTextColor(dc, eventColors[i])
+	} else {
+		setTextColor(dc, colMuted)
+	}
+	put(dc, spawnEvents[i].name, rect{box.Right + 8, r.Top, r.Right - 6, r.Bottom}, dtLeft|dtVCenter|dtSingleLine)
 }
 
 func (a *app) paintField(dc windows.Handle, r rect, s string, focused bool, placeholder string) {
 	if focused {
 		fillRoundRect(dc, r, 8, colAccent)
-		fillRoundRect(dc, rect{r.Left + 2, r.Top + 2, r.Right - 2, r.Bottom - 2}, 6, colField)
+		fillRoundRect(dc, rect{r.Left + 2, r.Top + 2, r.Right - 2, r.Bottom - 2}, 10, colRaised)
 	} else {
-		fillRoundRect(dc, r, 8, colField)
+		fillRoundRect(dc, r, 10, colRaised)
+		strokeRoundRect(dc, r, 10, colBorder, 1)
 	}
 	selectObject(dc, a.font)
 	inner := rect{r.Left + 12, r.Top, r.Right - 10, r.Bottom}
 	flags := uint32(dtLeft | dtVCenter | dtSingleLine)
 	if s == "" && !focused {
-		setTextColor(dc, rgb(105, 115, 135))
+		setTextColor(dc, colMuted)
 		put(dc, placeholder, inner, flags)
 		return
 	}
@@ -700,6 +954,9 @@ func (a *app) targetInfoOrPlaceholder() string {
 
 func (a *app) shutdown() {
 	a.saveConfig()
+	if a.mongo != nil {
+		a.mongo.Close()
+	}
 	if a.picker != nil && a.picker.active {
 		a.picker.Stop()
 	}

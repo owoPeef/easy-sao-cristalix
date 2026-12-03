@@ -40,6 +40,7 @@ const (
 	noticeH      = 54
 	raidRowH     = 26
 	raidMaxShown = 4
+	timerRowStep = 33
 )
 
 func newOverlay(inst windows.Handle, a *app, kind cardKind) (*overlay, error) {
@@ -78,7 +79,13 @@ func newOverlay(inst windows.Handle, a *app, kind cardKind) (*overlay, error) {
 // Размер карточки: рейды — компактно и растут по числу записей.
 func (o *overlay) size() (int32, int32) {
 	if o.kind == cardTimers {
-		return cardW, 180
+		n := 1 // при всех выключенных — строка-подсказка
+		if o.app != nil {
+			if c := len(o.app.shownEvents()); c > 0 {
+				n = c
+			}
+		}
+		return cardW, int32(40 + n*timerRowStep + 7)
 	}
 	if o.kind == cardNotice {
 		return noticeW, noticeH
@@ -157,38 +164,38 @@ func (o *overlay) paint(dc windows.Handle, rc rect) {
 
 func (o *overlay) paintTimers(dc windows.Handle, rc rect) {
 	now := time.Now()
-	rows := []struct {
-		name  string
-		color uint32
-		next  time.Time
-	}{
-		{"ЛП", rgb(255, 198, 90), nextSlot(now, 0, 30)},
-		{"СП", rgb(104, 190, 255), nextSlot(now, 15, 45)},
-		{"СЛП", rgb(194, 140, 255), nextSlot(now, 10, 40)},
-		{"ЭП", rgb(115, 225, 160), o.app.epNext},
-	}
+	shown := o.app.shownEvents()
 	y := int32(40)
-	for i, row := range rows {
+	if len(shown) == 0 {
+		selectObject(dc, o.font)
+		setTextColor(dc, colMuted)
+		put(dc, "Все таймеры выключены", rect{14, y, rc.Right - 14, y + 31}, dtLeft|dtVCenter|dtSingleLine)
+		return
+	}
+	for _, i := range shown {
+		ev := spawnEvents[i]
+		color := eventColors[i]
+		next := nextSlot(now, ev.minutes...)
 		if i == o.app.selected {
 			fillRoundRect(dc, rect{8, y, rc.Right - 8, y + 31}, 8, rgb(44, 50, 66))
 		}
 		selectObject(dc, o.fontBold)
-		setTextColor(dc, row.color)
-		put(dc, row.name, rect{18, y, 68, y + 31}, dtLeft|dtVCenter|dtSingleLine)
+		setTextColor(dc, color)
+		put(dc, ev.name, rect{18, y, 68, y + 31}, dtLeft|dtVCenter|dtSingleLine)
 
 		selectObject(dc, o.font)
 		setTextColor(dc, colMuted)
-		put(dc, row.next.Format("15:04"), rect{68, y, 124, y + 31}, dtLeft|dtVCenter|dtSingleLine)
+		put(dc, next.Format("15:04"), rect{68, y, 124, y + 31}, dtLeft|dtVCenter|dtSingleLine)
 
-		left := countdown(row.next, now)
-		col := row.color
+		left := countdown(next, now)
+		col := color
 		if left <= 10 {
 			col = colBad
 		}
 		selectObject(dc, o.fontBold)
 		setTextColor(dc, col)
 		put(dc, fmt.Sprintf("%02d:%02d", left/60, left%60), rect{124, y, rc.Right - 16, y + 31}, dtRight|dtVCenter|dtSingleLine)
-		y += 33
+		y += timerRowStep
 	}
 }
 
@@ -235,7 +242,11 @@ func (o *overlay) SetMoveMode(v bool) {
 		style |= uintptr(wsExTransparent)
 	}
 	procSetWindowLongPtrW.Call(uintptr(o.hwnd), uintptr(index), style)
-	setWindowPos(o.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpShowWindow)
+	after := uintptr(0)
+	if o.app.cfg.AlwaysOnTop {
+		after = hwndTopmost
+	}
+	setWindowPos(o.hwnd, after, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpShowWindow)
 	invalidate(o.hwnd)
 }
 func (o *overlay) Refresh() {
@@ -256,6 +267,14 @@ func (o *overlay) sync() {
 		showWindow(o.hwnd, swHide)
 		return
 	}
+	if !o.app.cfg.AlwaysOnTop {
+		foreground := getAncestor(getForegroundWindow(), gaRoot)
+		target := getAncestor(o.target, gaRoot)
+		if foreground == 0 || target == 0 || foreground != target {
+			showWindow(o.hwnd, swHide)
+			return
+		}
+	}
 	var p point
 	clientToScreen(o.target, &p)
 	w, h := o.size()
@@ -264,7 +283,11 @@ func (o *overlay) sync() {
 		client, _ := getClientRect(o.target)
 		x = p.X + (client.Right-w)/2
 	}
-	setWindowPos(o.hwnd, hwndTopmost, x, y, w, h, swpNoActivate|swpShowWindow)
+	after := uintptr(0)
+	if o.app.cfg.AlwaysOnTop {
+		after = hwndTopmost
+	}
+	setWindowPos(o.hwnd, after, x, y, w, h, swpNoActivate|swpShowWindow)
 	if w != o.lastW || h != o.lastH {
 		o.lastW, o.lastH = w, h
 		setRoundRegion(o.hwnd, w, h, 14)
@@ -289,21 +312,6 @@ func (o *overlay) Close() {
 			deleteObject(h)
 		}
 	}
-}
-
-// Ближайший спавн по настенным часам: minutes — минуты в часе (xx:MM:00).
-// ЛП: 0, 30 • СП: 15, 45 • СЛП: 10, 40
-func nextSlot(now time.Time, minutes ...int) time.Time {
-	var best time.Time
-	for dh := 0; dh <= 1; dh++ {
-		for _, m := range minutes {
-			c := time.Date(now.Year(), now.Month(), now.Day(), now.Hour()+dh, m, 0, 0, now.Location())
-			if c.After(now) && (best.IsZero() || c.Before(best)) {
-				best = c
-			}
-		}
-	}
-	return best
 }
 
 func countdown(target, now time.Time) int {

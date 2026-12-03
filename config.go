@@ -7,13 +7,17 @@ import (
 )
 
 type config struct {
-	LogPath   string `json:"logPath"`
-	EPMinutes int    `json:"epMinutes"`
-	HasPos    bool   `json:"hasPos"`
-	TimerX    int32  `json:"timerX"`
-	TimerY    int32  `json:"timerY"`
-	RaidX     int32  `json:"raidX"`
-	RaidY     int32  `json:"raidY"`
+	LogPath           string   `json:"logPath"`
+	MongoURIProtected string   `json:"mongoUriProtected"`
+	AlwaysOnTop       bool     `json:"alwaysOnTop"`
+	TargetExe         string   `json:"targetExe"`
+	TargetTitle       string   `json:"targetTitle"`
+	HiddenEvents      []string `json:"hiddenEvents"` // таймеры, снятые галочкой (ЛП/СП/СЛП/ЭП)
+	HasPos            bool     `json:"hasPos"`
+	TimerX            int32    `json:"timerX"`
+	TimerY            int32    `json:"timerY"`
+	RaidX             int32    `json:"raidX"`
+	RaidY             int32    `json:"raidY"`
 }
 
 func configPath() string {
@@ -33,12 +37,9 @@ func defaultLogDir() string {
 }
 
 func loadConfig() config {
-	c := config{LogPath: defaultLogDir(), EPMinutes: 60}
+	c := config{LogPath: defaultLogDir()}
 	if b, err := os.ReadFile(configPath()); err == nil {
 		_ = json.Unmarshal(b, &c)
-	}
-	if c.EPMinutes <= 0 || c.EPMinutes > 1440 {
-		c.EPMinutes = 60
 	}
 	return c
 }
